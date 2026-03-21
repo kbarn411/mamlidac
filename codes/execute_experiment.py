@@ -135,6 +135,146 @@ def main_maml_training_loop(maml, train_loader, meta_valid_loader, scalers,
                 best_mare = mare
     return maml, train_losses, valid_losses, r2s_valid
 
+def main_reptile_training_loop(model, train_loader, meta_valid_loader, scalers,
+                            cond_names, criterion, input_channels, flag_scale_target, flag_two_transforms, 
+                            epochs=100, adaptation_steps=5,
+                            device='cuda', savedir='.',
+                            similarity_vals=None, solute_name_dict=None,
+                            flag_clean_start=True,
+                           ):
+    train_losses = []
+    valid_losses = []
+    r2s_valid = []
+    best_valid_loss = float('inf')
+    if len(scalers) == 1: 
+        scaler = scalers[0]
+    if len(scalers) == 2: 
+        scaler = scalers[0]
+        scaler2 = scalers[1]
+
+    if os.path.isfile(f'{savedir}/best_meta_model.pth') and not flag_clean_start:
+        model.load_state_dict(torch.load(f'{savedir}/best_meta_model.pth', weights_only=True))
+
+    if (similarity_vals is not None) and (solute_name_dict is not None):
+        name_solute_dict = {value: key for key, value in solute_name_dict.items()}
+        weights_dict = {key: round(1.0 + similarity_vals.loc[name_solute_dict[key], 'max'], 3) for key, value in name_solute_dict.items()}
+    else:
+        weights_dict = {value: 1.0 for key, value in solute_name_dict.items()}
+
+    global current_epoch
+    current_epoch = 0
+    
+    for epoch in tqdm(range(epochs)):
+        current_epoch = epoch
+        
+        model = model.to(device)
+            
+        model.train()
+        train_loss = 0
+        r2 = 0
+
+        train_loader = get_loaders(df, 'meta-training')
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-4)
+        for data in train_loader:
+            model = model.to(device)
+            
+            data[0] = data[0].to(device)
+            data[1] = data[1].to(device)
+
+            ts_scaler = weights_dict[data[1].smiles[0]]
+
+            for step in range(adaptation_steps):
+                optimizer.zero_grad()
+                if cond_names:
+                    out, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch, data[0].temps)
+                else:
+                    out, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch)
+                loss = criterion(out.squeeze(), data[0].y) * ts_scaler
+
+                loss.backward()
+                optimizer.step()
+                
+        with torch.no_grad():
+            model.eval()
+            
+            y_true = []
+            y_pred = []
+            for data in train_loader:
+                data[0] = data[0].to(device)
+                data[1] = data[1].to(device)
+                if cond_names:
+                    out2, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch, data[0].temps)
+                else:
+                    out2, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch)
+                y_true.extend(data[0].y.cpu().numpy())
+                y_pred.extend(out2.squeeze().detach().cpu().numpy())
+            y_true = np.array(y_true)
+            y_pred = np.array(y_pred)
+    
+            if flag_scale_target:
+                if flag_two_transforms:
+                  y_true_unscaled = scaler2.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler2.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+                  y_true_unscaled = scaler.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+                else:
+                  y_true_unscaled = scaler.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+        
+            metric = RegressionMetric(y_true_unscaled, y_pred_unscaled)
+            train_loss = metric.get_metric_by_name('RMSE')['RMSE']
+            train_losses.append(train_loss)
+        
+            
+            valid_loss = 0
+            y_true = []
+            y_pred = []
+            for data in meta_valid_loader:
+                data[0] = data[0].to(device)
+                data[1] = data[1].to(device)
+                if cond_names:
+                    out2, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch, data[0].temps)
+                else:
+                    out2, _ = model(data[0].x, data[0].edge_index, data[0].edge_attr, data[1].x, data[1].edge_index, data[1].edge_attr, data[0].batch, data[1].batch)
+                loss_val = criterion(out2.squeeze(), data[0].y)
+                valid_loss += loss_val.detach().cpu().item()
+                y_true.extend(data[0].y.cpu().numpy())
+                y_pred.extend(out2.squeeze().detach().cpu().numpy())
+            valid_loss /= len(meta_valid_loader)
+            y_true = np.array(y_true)
+            y_pred = np.array(y_pred)
+    
+            if flag_scale_target:
+                if flag_two_transforms:
+                  y_true_unscaled = scaler2.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler2.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+                  y_true_unscaled = scaler.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+                else:
+                  y_true_unscaled = scaler.inverse_transform(y_true.reshape(-1, 1)).flatten()
+                  y_pred_unscaled = scaler.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+        
+            metric = RegressionMetric(y_true_unscaled, y_pred_unscaled)
+            rmse = metric.get_metric_by_name('RMSE')['RMSE']
+            r2 = metric.get_metric_by_name('R2')['R2']
+            mae = metric.get_metric_by_name('MAE')['MAE']
+            mare = float(np.mean(np.abs(y_true_unscaled - y_pred_unscaled) / np.abs(y_true_unscaled + 1e-8), axis=0))
+        
+            valid_losses.append(valid_loss)
+            r2s_valid.append(r2)
+            
+            if valid_loss < best_valid_loss:
+                best_valid_loss = valid_loss
+                torch.save(model.state_dict(), f'{savedir}/best_meta_model.pth')
+                best_train_loss = train_loss
+                best_valid_loss = valid_loss
+                best_r2 = r2
+                best_rmse = rmse
+                best_mae = mae
+                best_mare = mare
+    return model, train_losses, valid_losses, r2s_valid
+
+
 def fine_tuning_experiment_run(df, 
                                random_state_adjust, 
                                maml, solute_name_dict, use_cross_val, use_adjust_val_subset, fold_to_use, 
@@ -355,6 +495,7 @@ def main():
     savedir = '.'
     flag_just_fine_tune = False
     flag_no_ft = False
+    flag_use_reptile = False
 
     if not os.path.exists(savedir):
         os.makedirs(savedir)
@@ -382,14 +523,27 @@ def main():
         embedding_size = 128, hidden_dim = 256,
         linear_size = [256,128], add_params_num = len(cond_names))
 
-    maml = l2l.algorithms.MAML(GCN_model, lr=5e-5, first_order=True).to(device)
-    optimizer_maml = torch.optim.Adam(maml.parameters(), lr=5e-6)
-
     criterion = torch.nn.MSELoss()
     global current_epoch
     current_epoch = 0
 
     if not flag_just_fine_tune:
+      if flag_use_reptile:
+        maml = GCN(
+            AtomMessagePassing,
+            input_channels = input_channels, input_channels2 = int(input_channels / 2),
+            embedding_size = 128, hidden_dim = 256,
+            linear_size = [256,128], add_params_num = len(cond_names))
+        maml, train_losses, valid_losses, r2s_valid = main_reptile_training_loop(model, train_loader, meta_valid_loader, scalers,
+                                                                        cond_names, criterion, input_channels, flag_scale_target, flag_two_transforms, 
+                                                                        epochs=12000, adaptation_steps=3,
+                                                                        device='cuda', savedir='.',
+                                                                        similarity_vals=similarity_vals, solute_name_dict=solute_name_dict,
+                                                                        flag_clean_start=True,
+                                                                       )
+      else:
+        maml = l2l.algorithms.MAML(GCN_model, lr=5e-5, first_order=True).to(device)
+        optimizer_maml = torch.optim.Adam(maml.parameters(), lr=5e-6)
         maml, train_losses, valid_losses, r2s_valid = main_maml_training_loop(maml, 
                                                                         train_loader, meta_valid_loader, scalers,
                                                                         optimizer_maml, cond_names, criterion, input_channels, flag_scale_target, flag_two_transforms,
